@@ -5,6 +5,10 @@ import 'package:dio/dio.dart';
 import 'package:flutter/foundation.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:permission_handler/permission_handler.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+
+import 'download_metadata_writer.dart';
+import 'audio_file_format.dart';
 
 import '../config/app_config.dart';
 import '../models/music_models.dart';
@@ -47,11 +51,48 @@ class DownloadService {
   int _running = 0;
   final List<_PendingTask> _queue = [];
 
+  static const _customDownloadDirKey = 'settings.custom_download_dir';
+
+  /// 获取用户自定义下载目录（若未设置返回 null）。
+  Future<String?> getCustomDownloadDir() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      return prefs.getString(_customDownloadDirKey);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// 设置自定义下载目录（传 null 或空重置为系统默认）。
+  Future<void> setCustomDownloadDir(String? path) async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      if (path == null || path.isEmpty) {
+        await prefs.remove(_customDownloadDirKey);
+      } else {
+        await prefs.setString(_customDownloadDirKey, path);
+      }
+    } catch (_) {}
+  }
+
   /// 持久下载目录。
   ///
   /// Android 优先使用系统公共下载目录（/storage/emulated/0/Download/KA Music），
   /// 需要存储权限；其他平台或获取失败时回退到应用文档目录。
   Future<Directory> downloadDir() async {
+    try {
+      final customPath = await getCustomDownloadDir();
+      if (customPath != null && customPath.trim().isNotEmpty) {
+        final customDir = Directory(customPath.trim());
+        if (!customDir.existsSync()) {
+          await customDir.create(recursive: true);
+        }
+        return customDir;
+      }
+    } catch (e) {
+      debugPrint('[KA Music] Custom download dir error: $e');
+    }
+
     if (Platform.isAndroid) {
       try {
         // Android 11+ 需要 MANAGE_EXTERNAL_STORAGE 权限才能写入公共目录
@@ -252,11 +293,38 @@ class DownloadService {
         await partFile.rename(targetPath);
       }
 
+      // A server may downgrade the requested quality. Match the extension to
+      // the actual codec so other players choose the correct metadata parser.
+      final format = await inspectAudioFile(targetPath);
+      final extension = switch (format.format) {
+        AudioFileFormat.mp3 => '.mp3',
+        AudioFileFormat.flac => '.flac',
+        AudioFileFormat.unsupported => null,
+      };
+      if (extension != null && !targetPath.endsWith(extension)) {
+        final corrected = targetPath.substring(0, targetPath.lastIndexOf('.')) + extension;
+        await File(targetPath).rename(corrected);
+        return corrected;
+      }
       return targetPath;
     } finally {
       _cancelTokens.remove(key);
     }
   }
+
+  /// User downloads await this step before becoming visible as completed.
+  /// Playback cache files remain untouched and do not fetch metadata or lyrics.
+  Future<DownloadMetadataResult> writeDownloadMetadata({
+    required String filePath,
+    required Song song,
+    String? lyricsText,
+    bool saveLyricsFile = false,
+  }) => DownloadMetadataWriter.write(
+    filePath: filePath,
+    song: song,
+    lyricsText: lyricsText,
+    saveLyricsFile: saveLyricsFile,
+  );
 
   /// 取消下载/缓存任务。
   Future<void> cancel(String cacheKey) async {
@@ -272,6 +340,8 @@ class DownloadService {
     if (file.existsSync()) {
       await file.delete();
     }
+    final sidecar = File(DownloadMetadataWriter.lyricsFilePath(path));
+    if (await sidecar.exists()) await sidecar.delete();
   }
 
   /// 获取文件大小（字节），不存在返回 0。
