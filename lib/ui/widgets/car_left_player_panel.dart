@@ -2,8 +2,10 @@ import 'package:flutter/material.dart';
 import '../design_tokens.dart';
 import '../../controllers/auth_controller.dart';
 import '../../controllers/player_controller.dart';
+import '../../controllers/theme_controller.dart';
 import '../../models/music_models.dart';
 import 'artwork.dart';
+import 'favorite_button.dart';
 import 'marquee_text.dart';
 import 'toast.dart';
 
@@ -23,8 +25,9 @@ class CarLeftPlayerPanel extends StatelessWidget {
   Widget build(BuildContext context) {
     final size = MediaQuery.sizeOf(context);
     final isSmallScreen = size.width < 960;
-    final panelWidth = isSmallScreen ? 320.0 : 380.0;
-    final panelPadding = isSmallScreen ? 14.0 : 20.0;
+    final scaleRatio = (ThemeController.instance.carModeScale / 1.15).clamp(0.7, 1.5);
+    final panelWidth = (isSmallScreen ? 320.0 : 380.0) * scaleRatio;
+    final panelPadding = (isSmallScreen ? 14.0 : 20.0) * scaleRatio;
 
     if (size.height < 150) {
       return SizedBox(width: panelWidth);
@@ -469,12 +472,19 @@ class CarLeftPlayerPanel extends StatelessWidget {
                                     overflow: TextOverflow.ellipsis,
                                   ),
                             subtitle: Text(song.artist),
-                            trailing: active
-                                ? Icon(
-                                    player.isPlaying ? Icons.equalizer_rounded : Icons.pause_rounded,
+                            trailing: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                FavoriteIconButton(song: song, auth: auth),
+                                if (active)
+                                  Icon(
+                                    player.isPlaying
+                                        ? Icons.equalizer_rounded
+                                        : Icons.pause_rounded,
                                     color: colorScheme.primary,
-                                  )
-                                : null,
+                                  ),
+                              ],
+                            ),
                             onTap: () {
                               Navigator.of(sheetContext).pop();
                               player.playSong(song, queue: player.queue);

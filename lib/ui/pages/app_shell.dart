@@ -11,6 +11,7 @@ import '../../controllers/local_music_controller.dart';
 import '../../services/cache_service.dart';
 import '../../services/music_api.dart';
 import '../widgets/liquid_glass_ui.dart';
+import '../widgets/favorite_button.dart';
 import '../widgets/mini_player.dart';
 import '../widgets/artwork.dart';
 import '../widgets/car_left_player_panel.dart';
@@ -18,6 +19,7 @@ import '../adaptive_layout.dart';
 import 'home_page.dart';
 import 'library_page.dart';
 import 'player_page.dart';
+import 'rank_page.dart';
 import 'search_page.dart';
 import 'settings_page.dart';
 
@@ -209,7 +211,7 @@ class _AppShellState extends State<AppShell>
       final baseTextScaler = MediaQuery.textScalerOf(context);
       final scaledTextScaler = _RelativeTextScaler(
         base: baseTextScaler,
-        multiplier: ThemeController.carModeFontScaleFactor,
+        multiplier: widget.theme.carModeScale,
       );
       return _wrapPlayerOverlay(MediaQuery(
         data: MediaQuery.of(context).copyWith(textScaler: scaledTextScaler),
@@ -423,6 +425,7 @@ class _AppShellState extends State<AppShell>
                 currentIndex: portraitIndex,
                 onTap: _setPortraitIndex,
                 player: widget.player,
+                auth: widget.auth,
                 onOpenPlayer: _openPlayer,
               ),
       ),
@@ -529,6 +532,23 @@ class _AppShellState extends State<AppShell>
                 ],
               ),
             ),
+          ),
+          // Rank Icon
+          IconButton(
+            tooltip: '排行榜',
+            iconSize: 28,
+            icon: const Icon(Icons.leaderboard_rounded),
+            onPressed: () {
+              Navigator.of(context).push(
+                MaterialPageRoute(
+                  builder: (_) => RankPage(
+                    api: widget.api,
+                    auth: widget.auth,
+                    player: widget.player,
+                  ),
+                ),
+              );
+            },
           ),
           // Settings Icon
           IconButton(
@@ -700,12 +720,14 @@ class _LiquidGlassBottomBar extends StatelessWidget {
     required this.currentIndex,
     required this.onTap,
     required this.player,
+    required this.auth,
     required this.onOpenPlayer,
   });
 
   final int currentIndex;
   final ValueChanged<int> onTap;
   final PlayerController player;
+  final AuthController auth;
   final VoidCallback onOpenPlayer;
 
   @override
@@ -756,57 +778,70 @@ class _LiquidGlassBottomBar extends StatelessWidget {
           ),
           child: ClipRRect(
             borderRadius: BorderRadius.circular(100),
-            child: BackdropFilter(
-              filter: ThemeController.instance.liquidGlassEnabled
-                  ? ImageFilter.blur(sigmaX: 28, sigmaY: 28)
-                  : ImageFilter.blur(sigmaX: 0, sigmaY: 0),
-              child: DecoratedBox(
-                decoration: BoxDecoration(
-                  borderRadius: BorderRadius.circular(100),
-                  // iOS 26 极透微光物理透镜折射渐变
-                  gradient: LinearGradient(
-                    begin: Alignment.topCenter,
-                    end: Alignment.bottomCenter,
-                    colors: isDark
-                        ? [
-                            const Color(0xFF1E2433).withValues(alpha: .52),
-                            const Color(0xFF10141D).withValues(alpha: .36),
-                          ]
-                        : [
-                            Colors.white.withValues(alpha: .52),
-                            Colors.white.withValues(alpha: .26),
-                          ],
+            child: Builder(
+              builder: (context) {
+                final isLiquid = ThemeController.instance.liquidGlassEnabled;
+                final body = DecoratedBox(
+                  decoration: BoxDecoration(
+                    borderRadius: BorderRadius.circular(100),
+                    gradient: isLiquid
+                        ? LinearGradient(
+                            begin: Alignment.topCenter,
+                            end: Alignment.bottomCenter,
+                            colors: isDark
+                                ? [
+                                    const Color(0xFF1E2433).withValues(alpha: .52),
+                                    const Color(0xFF10141D).withValues(alpha: .36),
+                                  ]
+                                : [
+                                    Colors.white.withValues(alpha: .52),
+                                    Colors.white.withValues(alpha: .26),
+                                  ],
+                          )
+                        : null,
+                    color: isLiquid ? null : (isDark ? const Color(0xFF181D28) : Colors.white),
+                    border: Border.all(
+                      color: isDark
+                          ? Colors.white.withValues(alpha: .22)
+                          : (isLiquid
+                              ? Colors.white.withValues(alpha: .92)
+                              : Colors.black.withValues(alpha: .08)),
+                      width: 1.1,
+                    ),
                   ),
-                  border: Border.all(
-                    color: isDark
-                        ? Colors.white.withValues(alpha: .22)
-                        : Colors.white.withValues(alpha: .92),
-                    width: 1.1,
+                  child: Row(
+                    children: [
+                      _LiquidNavItem(
+                        icon: Icons.home_outlined,
+                        activeIcon: Icons.home_rounded,
+                        label: '首页',
+                        isSelected: currentIndex == 0,
+                        onTap: () => onTap(0),
+                      ),
+                      _CenterPlayerDisc(
+                        player: player,
+                        auth: auth,
+                        onOpenPlayer: onOpenPlayer,
+                      ),
+                      _LiquidNavItem(
+                        icon: Icons.person_outline_rounded,
+                        activeIcon: Icons.person_rounded,
+                        label: '我的',
+                        isSelected: currentIndex == 1,
+                        onTap: () => onTap(1),
+                      ),
+                    ],
                   ),
-                ),
-                child: Row(
-                  children: [
-                    _LiquidNavItem(
-                      icon: Icons.home_outlined,
-                      activeIcon: Icons.home_rounded,
-                      label: '首页',
-                      isSelected: currentIndex == 0,
-                      onTap: () => onTap(0),
-                    ),
-                    _CenterPlayerDisc(
-                      player: player,
-                      onOpenPlayer: onOpenPlayer,
-                    ),
-                    _LiquidNavItem(
-                      icon: Icons.person_outline_rounded,
-                      activeIcon: Icons.person_rounded,
-                      label: '我的',
-                      isSelected: currentIndex == 1,
-                      onTap: () => onTap(1),
-                    ),
-                  ],
-                ),
-              ),
+                );
+
+                if (isLiquid) {
+                  return BackdropFilter(
+                    filter: ImageFilter.blur(sigmaX: 28, sigmaY: 28),
+                    child: body,
+                  );
+                }
+                return body;
+              },
             ),
           ),
         ),
@@ -820,10 +855,12 @@ class _LiquidGlassBottomBar extends StatelessWidget {
 class _CenterPlayerDisc extends StatefulWidget {
   const _CenterPlayerDisc({
     required this.player,
+    required this.auth,
     required this.onOpenPlayer,
   });
 
   final PlayerController player;
+  final AuthController auth;
   final VoidCallback onOpenPlayer;
 
   @override
@@ -901,6 +938,7 @@ class _CenterPlayerDiscState extends State<_CenterPlayerDisc>
               child: SizedBox.square(
                 dimension: 46,
                 child: Stack(
+                  clipBehavior: Clip.none,
                   alignment: Alignment.center,
                   children: [
                     // 1. 外圈环形播放进度条（仅显示已播放进度弧线）
@@ -1001,6 +1039,16 @@ class _CenterPlayerDiscState extends State<_CenterPlayerDisc>
                               ),
                       ),
                     ),
+                    if (song != null)
+                      Positioned(
+                        right: -6,
+                        top: -6,
+                        child: FavoriteBadge(
+                          song: song,
+                          auth: widget.auth,
+                          size: 22,
+                        ),
+                      ),
                   ],
                 ),
               ),

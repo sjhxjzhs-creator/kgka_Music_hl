@@ -6,14 +6,18 @@ import 'package:audio_service/audio_service.dart';
 import 'package:flutter/services.dart';
 
 import 'config/app_config.dart';
+import 'models/music_models.dart';
 import 'controllers/auth_controller.dart';
 import 'controllers/download_controller.dart';
 import 'controllers/player_controller.dart';
 import 'controllers/local_music_controller.dart';
 import 'controllers/theme_controller.dart';
 import 'core/api_client.dart';
+import 'core/tls_trust.dart';
 import 'services/cache_service.dart';
+import 'services/deep_link_service.dart';
 import 'services/device_info_service.dart';
+import 'services/log_service.dart';
 import 'services/download_service.dart';
 import 'services/music_audio_handler.dart';
 import 'services/music_api.dart';
@@ -25,6 +29,10 @@ import 'ui/widgets/toast.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
+  // Windows 系统根证书库可能缺少较新的信任锚（如 TrustAsia TLS RSA Root CA），
+  // 导致登录等 HTTPS 请求报 CERTIFICATE_VERIFY_FAILED；内置补充根证书。
+  installExtraRootTrust();
+  await LogService.instance.init();
   await AppConfig.loadCustomBaseUrl();
 
   final client = ApiClient();
@@ -43,12 +51,14 @@ Future<void> main() async {
   await themeController.detectAutomotive(const DeviceInfoService());
   await themeController.load();
 
-  runApp(KaMusicApp(
-    client: client,
-    api: api,
-    audioHandler: audioHandler,
-    themeController: themeController,
-  ));
+  runApp(
+    KaMusicApp(
+      client: client,
+      api: api,
+      audioHandler: audioHandler,
+      themeController: themeController,
+    ),
+  );
 }
 
 class KaMusicApp extends StatefulWidget {
@@ -96,14 +106,67 @@ class _KaMusicAppState extends State<KaMusicApp> with WidgetsBindingObserver {
       ..cacheService = _cacheService
       ..localMusic = _localMusic;
     _theme = widget.themeController;
+    _wireSystemMediaFavorite();
     _auth.restore();
     _downloads.initialize();
     _restorePlaybackState();
+    DeepLinkService.initialize(player: _player, api: _api);
+  }
+
+  /// 把收藏能力接入系统媒体通知（锁屏/状态栏下拉的播放器）。
+  ///
+  /// audio_service 0.18 的 MediaControl.custom 会在 Android 13+ 的系统
+  /// 媒体控制中渲染自定义按钮（占用自定义动作槽位）；点击经插件转发到
+  /// [MusicAudioHandler.customAction]，最终执行 [_toggleFavoriteFromControls]。
+  void _wireSystemMediaFavorite() {
+    widget.audioHandler.attachFavoriteControl(
+      isFavorite: () {
+        final song = _player.currentSong;
+        return song != null && _auth.isLiked(song);
+      },
+      onToggle: _toggleFavoriteFromControls,
+    );
+    // 收藏状态、登录态、歌单加载、切歌都会改变按钮图标/可用性。
+    _auth.addListener(_refreshSystemMediaControls);
+    _player.addListener(_refreshSystemMediaControls);
+  }
+
+  /// 收藏状态等外部变化后刷新系统媒体通知。
+  void _refreshSystemMediaControls() {
+    if (!mounted) return;
+    widget.audioHandler.refreshMediaControls();
+  }
+
+  /// 系统媒体通知收藏按钮的点击处理：与界面内 FavoriteAction 同一守卫逻辑，
+  /// 走酷狗「我喜欢」歌单接口，失败回滚由 AuthController 内部处理。
+  Future<void> _toggleFavoriteFromControls() async {
+    final song = _player.currentSong;
+    if (song == null) return;
+    if (song.source != SongSource.kugou) {
+      Toast.info('该音源暂不支持收藏');
+      return;
+    }
+    if (!_auth.isLoggedIn) {
+      Toast.info('请先登录后再收藏');
+      return;
+    }
+    if (_auth.likedPlaylist == null) {
+      Toast.info('收藏列表加载中，请稍后重试');
+      return;
+    }
+    try {
+      await _auth.toggleLike(song);
+    } catch (_) {
+      Toast.error('操作失败，请稍后重试');
+    }
   }
 
   /// 恢复上次的播放队列和进度。
   Future<void> _restorePlaybackState() async {
-    await _player.restoreQueueState();
+    // 如果用户在本地状态读取完成前已经主动点歌，恢复流程会取消，
+    // 避免已保存的旧队列覆盖用户刚刚选择的歌曲。
+    if (!await _player.restoreQueueState()) return;
+    final restoredSong = _player.currentSong;
     // 开机自启播放（推荐歌单）开启时，不预加载上次的歌曲：首页的自动播放逻辑
     // 会用每日推荐歌单接管，避免恢复队列与自动播放竞争覆盖同一播放源。
     if (await PlayerController.isAutoPlayOnStartup()) {
@@ -112,30 +175,54 @@ class _KaMusicAppState extends State<KaMusicApp> with WidgetsBindingObserver {
     // “恢复上次播放列表”开启时：恢复上次队列/进度并自动播放（与推荐歌单互斥，
     // 不会走到上述分支）。本地无记录则尝试服务端「继续播放」。
     if (await PlayerController.isResumeLastPlaylistOnStartup()) {
-      if (_player.currentSong != null) {
-        unawaited(_player.prepareRestoredSong(autoPlay: true));
+      if (restoredSong != null) {
+        if (!identical(_player.currentSong, restoredSong)) return;
+        unawaited(
+          _player.prepareRestoredSong(
+            autoPlay: true,
+            expectedSong: restoredSong,
+          ),
+        );
         return;
       }
+      // 本地恢复期间用户已主动点歌，不再用服务端记录覆盖。
+      if (_player.currentSong != null) return;
       try {
         final latest = await _api.latestListenSongs();
         if (_player.currentSong != null || latest.songs.isEmpty) return;
         _player.restoreFromServerQueue(latest.songs);
-        unawaited(_player.prepareRestoredSong(autoPlay: true));
+        final serverRestoredSong = _player.currentSong;
+        if (serverRestoredSong != null) {
+          unawaited(
+            _player.prepareRestoredSong(
+              autoPlay: true,
+              expectedSong: serverRestoredSong,
+            ),
+          );
+        }
       } catch (_) {
         // 服务端恢复失败静默忽略，保持空状态。
       }
       return;
     }
-    if (_player.currentSong != null) {
-      unawaited(_player.prepareRestoredSong());
+    if (restoredSong != null) {
+      if (!identical(_player.currentSong, restoredSong)) return;
+      unawaited(_player.prepareRestoredSong(expectedSong: restoredSong));
       return;
     }
+    // 读取开关期间用户已主动点歌，不能把这首新歌当成旧记录预加载。
+    if (_player.currentSong != null) return;
     // 本地无播放记录时，尝试用服务端「继续播放」信息恢复。
     try {
       final latest = await _api.latestListenSongs();
       if (_player.currentSong != null || latest.songs.isEmpty) return;
       _player.restoreFromServerQueue(latest.songs);
-      unawaited(_player.prepareRestoredSong());
+      final serverRestoredSong = _player.currentSong;
+      if (serverRestoredSong != null) {
+        unawaited(
+          _player.prepareRestoredSong(expectedSong: serverRestoredSong),
+        );
+      }
     } catch (_) {
       // 服务端恢复失败静默忽略，保持空状态。
     }
@@ -144,6 +231,9 @@ class _KaMusicAppState extends State<KaMusicApp> with WidgetsBindingObserver {
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
+    _auth.removeListener(_refreshSystemMediaControls);
+    _player.removeListener(_refreshSystemMediaControls);
+    widget.audioHandler.detachFavoriteControl();
     _auth.dispose();
     // 退出前保存播放状态
     _player.persistCurrentStateSync();
@@ -158,7 +248,6 @@ class _KaMusicAppState extends State<KaMusicApp> with WidgetsBindingObserver {
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     super.didChangeAppLifecycleState(state);
-    if (!_player.desktopLyricsEnabled) return;
     switch (state) {
       case AppLifecycleState.resumed:
         _player.setAppForeground(true);
@@ -197,7 +286,9 @@ class _KaMusicAppState extends State<KaMusicApp> with WidgetsBindingObserver {
               data: MediaQuery.of(context).copyWith(textScaler: textScaler),
               child: _AppBackground(
                 themeController: _theme,
-                child: _SystemUiOverlay(child: child ?? const SizedBox.shrink()),
+                child: _SystemUiOverlay(
+                  child: child ?? const SizedBox.shrink(),
+                ),
               ),
             );
           },
