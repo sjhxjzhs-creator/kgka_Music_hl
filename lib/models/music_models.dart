@@ -316,8 +316,9 @@ class PlaylistSummary {
   }
 
   factory PlaylistSummary.fromSimilar(Map<String, dynamic> json) {
+    final globalCollectionId = asString(json['global_collection_id']) ?? '';
     return PlaylistSummary(
-      id: asString(json['global_collection_id']) ?? '',
+      id: globalCollectionId,
       title: asString(json['collection_name']) ?? '未知歌单',
       coverUrl: normalizeImageUrl(
         asString(json['flexible_cover']) ?? asString(json['cover']),
@@ -325,6 +326,7 @@ class PlaylistSummary {
       songCount: asInt(json['song_count']) ?? asInt(json['count']),
       playCount: asInt(json['heat']),
       creatorName: asString(json['user_name']),
+      sourceGlobalId: globalCollectionId.isNotEmpty ? globalCollectionId : null,
     );
   }
   factory PlaylistSummary.fromUser(
@@ -358,9 +360,10 @@ class PlaylistSummary {
   }
 
   factory PlaylistSummary.fromDetail(Map<String, dynamic> json) {
+    final globalCollectionId = asString(json['global_collection_id']);
     return PlaylistSummary(
       id:
-          asString(json['global_collection_id']) ??
+          globalCollectionId ??
           asString(json['listid']) ??
           '',
       title: asString(json['name']) ?? '歌单',
@@ -371,7 +374,7 @@ class PlaylistSummary {
       playCount: asInt(json['heat']),
       creatorName: asString(json['list_create_username']),
       creatorUserId: asString(json['list_create_userid']),
-      sourceGlobalId: asString(json['list_create_gid']),
+      sourceGlobalId: asString(json['list_create_gid']) ?? globalCollectionId,
       sourceListId: asString(json['list_create_listid']),
     );
   }
@@ -416,6 +419,28 @@ class PlaylistSummary {
       'listId': listId,
       'musiclibId': musiclibId,
     };
+  }
+
+  /// 仅替换封面的副本（专辑详情补齐封面后用）。
+  PlaylistSummary copyWithCover(String? coverUrl) {
+    return PlaylistSummary(
+      id: id,
+      title: title,
+      subtitle: subtitle,
+      coverUrl: coverUrl ?? this.coverUrl,
+      songCount: songCount,
+      playCount: playCount,
+      isDefault: isDefault,
+      creatorName: creatorName,
+      creatorUserId: creatorUserId,
+      currentUserId: currentUserId,
+      sourceGlobalId: sourceGlobalId,
+      sourceListId: sourceListId,
+      type: type,
+      source: source,
+      listId: listId,
+      musiclibId: musiclibId,
+    );
   }
 }
 
@@ -466,6 +491,17 @@ class Song {
 
   /// 发行年份（[releaseDate] 的便捷取值）。
   int? get releaseYear => releaseDate?.year;
+
+  /// `album_audio_id` 是否是 `/song/url` 需要的数字 ID。
+  ///
+  /// 专辑列表接口只返回 hash，旧缓存里也可能残留 hash 冒充的 ID，
+  /// 这两种情况都必须当成「没有数字 ID」处理。
+  bool get hasNumericAlbumAudioId {
+    final id = albumAudioId;
+    if (id == null || id.isEmpty) return false;
+    return int.tryParse(id) != null;
+  }
+
   final List<ArtistRef> artists;
 
   /// 标记是否为云盘歌曲。云盘歌曲的播放地址需通过 `/user/cloud/url` 获取。
@@ -505,32 +541,31 @@ class Song {
     // 后缀；后缀为空时直接使用歌名本身，避免多余空格。
     // 兜底：最近播放等接口或非标内容（播客/电台）可能缺失上述字段，
     // 此时回退到 FileName 等备选字段，并剥离「歌手 - 」形式的歌手前缀。
+    final resolvedArtist = artistName.isNotEmpty
+        ? artistName
+        : asString(json['SingerName']) ??
+              asString(json['author_name']) ??
+              asString(json['singername']) ??
+              asString(json['singer_name']) ??
+              '未知艺人';
     final oriSongName = asString(json['OriSongName']);
     final suffix = asString(json['Suffix']) ?? '';
     var title = oriSongName == null || oriSongName.isEmpty
         ? null
         : (suffix.isNotEmpty ? '$oriSongName $suffix' : oriSongName);
-    if (title == null) {
-      final displayName =
-          asString(json['FileName']) ??
-          asString(json['songname']) ??
-          asString(json['name']) ??
-          asString(json['audio_name']);
-      title = displayName == null
-          ? null
-          : stripArtistNamePrefix(displayName, artistName);
+    title ??=
+        asString(json['FileName']) ??
+        asString(json['songname']) ??
+        asString(json['name']) ??
+        asString(json['audio_name']);
+    if (title != null) {
+      title = stripArtistNamePrefix(title, resolvedArtist);
     }
 
     return Song(
       id: songId ?? hash,
       title: title ?? '未知歌曲',
-      artist: artistName.isNotEmpty
-          ? artistName
-          : asString(json['SingerName']) ??
-                asString(json['author_name']) ??
-                asString(json['singername']) ??
-                asString(json['singer_name']) ??
-                '未知艺人',
+      artist: resolvedArtist,
       hash: hash,
       albumId: asString(json['AlbumID']) ?? asString(json['album_id']),
       albumAudioId: songId,
@@ -555,12 +590,13 @@ class Song {
     final audioId =
         asString(json['audio_id']) ?? asString(json['album_audio_id']);
     final author = asString(json['author_name']) ?? '未知艺人';
+    final rawTitle =
+        asString(json['songname']) ??
+        asString(json['filename']) ??
+        '未知歌曲';
     return Song(
       id: audioId ?? hash,
-      title:
-          asString(json['songname']) ??
-          asString(json['filename']) ??
-          '未知歌曲',
+      title: stripArtistNamePrefix(rawTitle, author),
       artist: author,
       hash: hash,
       albumId: asString(json['album_id']),
@@ -575,6 +611,48 @@ class Song {
     );
   }
 
+  /// 排行榜歌曲（`/rank/audio` 的 `songlist` 项）。
+  ///
+  /// 结构与其它接口不同：音源信息在 `audio_info`（`hash_128` / `duration_128`），
+  /// 降级信息在 `deprecated`，专辑封面在 `album_info.sizable_cover`。
+  factory Song.fromRankAudio(Map<String, dynamic> json) {
+    final audioInfo = asMap(json['audio_info']);
+    final deprecated = asMap(json['deprecated']);
+    final albumInfo = asMap(json['album_info']);
+    final transParam = asMap(json['trans_param']);
+    final authorName = asString(json['author_name']);
+    final artists = parseArtists(json, fallbackName: authorName);
+    final artistName = artists.map((artist) => artist.name).join(' / ');
+    final resolvedArtist = artistName.isNotEmpty
+        ? artistName
+        : (authorName ?? '未知艺人');
+    final rawTitle = asString(json['songname']) ?? '未知歌曲';
+    final hash =
+        asString(audioInfo['hash_128']) ?? asString(deprecated['hash']) ?? '';
+
+    return Song(
+      id:
+          asString(json['audio_id']) ??
+          asString(json['album_audio_id']) ??
+          hash,
+      title: stripArtistNamePrefix(rawTitle, resolvedArtist),
+      artist: resolvedArtist,
+      hash: hash,
+      albumId: asString(json['album_id']),
+      albumAudioId: asString(json['album_audio_id']),
+      albumName: asString(albumInfo['album_name']),
+      coverUrl: normalizeImageUrl(
+        asString(albumInfo['sizable_cover']) ??
+            asString(transParam['union_cover']),
+      ),
+      duration:
+          durationFromMilliseconds(audioInfo['duration_128']) ??
+          durationFromMilliseconds(deprecated['duration']),
+      releaseDate: releaseDateFromSongJson(json),
+      artists: artists,
+    );
+  }
+
   /// 推荐歌曲（/top/card）中的歌曲。
   factory Song.fromTopCard(Map<String, dynamic> json) {
     final songId = asString(json['songid']);
@@ -582,19 +660,28 @@ class Song {
     final authorName = asString(json['author_name']);
     final artists = parseArtists(json, fallbackName: authorName);
     final artistName = artists.map((artist) => artist.name).join(' / ');
+    final resolvedArtist = artistName.isNotEmpty
+        ? artistName
+        : authorName ?? '未知艺人';
+    final rawTitle = asString(json['songname']) ?? '未知歌曲';
     final hash = asString(json['hash']) ?? '';
     return Song(
       id: mixSongId ?? songId ?? hash,
-      title: asString(json['songname']) ?? '未知歌曲',
-      artist: artistName.isNotEmpty ? artistName : authorName ?? '未知艺人',
+      title: stripArtistNamePrefix(rawTitle, resolvedArtist),
+      artist: resolvedArtist,
       hash: hash,
       albumId: asString(json['album_id']),
-      albumAudioId: mixSongId ?? songId,
+      albumAudioId:
+          asString(json['album_audio_id']) ??
+          mixSongId ??
+          songId,
       albumName: asString(json['album_name']),
       coverUrl: normalizeImageUrl(asString(json['sizable_cover'])),
       artists: artists,
       // /top/card 的 time_length 是带小数的秒数（如 259.16）。
-      duration: durationFromTopCardSeconds(json['time_length']),
+      duration: durationFromTopCardSeconds(json['time_length']) ??
+          durationFromSeconds(json['time_length']) ??
+          durationFromMilliseconds(json['timelen']),
       releaseDate: releaseDateFromSongJson(json),
     );
   }
@@ -606,24 +693,33 @@ class Song {
       fallbackName: asString(json['author_name']),
     );
     final artistName = artists.map((artist) => artist.name).join(' / ');
+    final resolvedArtist = artistName.isNotEmpty
+        ? artistName
+        : asString(json['author_name']) ?? '未知艺人';
+    final rawTitle =
+        asString(json['songname']) ?? asString(json['audio_name']) ?? '未知歌曲';
     return Song(
       id: asString(json['mixsongid']) ?? songId ?? asString(json['hash']) ?? '',
-      title:
-          asString(json['songname']) ?? asString(json['audio_name']) ?? '未知歌曲',
-      artist: artistName.isNotEmpty
-          ? artistName
-          : asString(json['author_name']) ?? '未知艺人',
+      title: stripArtistNamePrefix(rawTitle, resolvedArtist),
+      artist: resolvedArtist,
       hash:
           asString(json['hash']) ??
           asString(json['hash_320']) ??
           asString(json['hash_flac']) ??
           '',
       albumId: asString(json['album_id']),
-      albumAudioId: asString(json['mixsongid']) ?? songId,
+      albumAudioId:
+          asString(json['album_audio_id']) ??
+          asString(json['mixsongid']) ??
+          songId,
       albumName: asString(json['album_name']),
       coverUrl: normalizeImageUrl(asString(json['sizable_cover'])),
       artists: artists,
-      duration: durationFromSeconds(json['time_length']),
+      duration:
+          durationFromTopCardSeconds(json['time_length']) ??
+          durationFromSeconds(json['time_length']) ??
+          durationFromMilliseconds(json['timelen']) ??
+          durationFromMilliseconds(json['timelength']),
       releaseDate: releaseDateFromSongJson(json),
     );
   }
@@ -634,11 +730,15 @@ class Song {
     final authorName = asString(json['author_name']);
     final artists = parseArtists(json, fallbackName: authorName);
     final artistName = artists.map((artist) => artist.name).join(' / ');
+    final resolvedArtist = artistName.isNotEmpty
+        ? artistName
+        : authorName ?? '未知艺人';
+    final rawTitle = asString(json['songname']) ?? '未知歌曲';
     final transParam = asMap(json['trans_param']);
     return Song(
       id: songId ?? mixSongId ?? asString(json['hash']) ?? '',
-      title: asString(json['songname']) ?? '未知歌曲',
-      artist: artistName.isNotEmpty ? artistName : authorName ?? '未知艺人',
+      title: stripArtistNamePrefix(rawTitle, resolvedArtist),
+      artist: resolvedArtist,
       hash: asString(json['hash']) ?? '',
       albumId: asString(json['album_id']),
       albumAudioId: mixSongId ?? songId,
@@ -652,13 +752,16 @@ class Song {
   factory Song.fromPlaylist(Map<String, dynamic> json) {
     final artists = parseArtists(json);
     final artist = artists.map((artist) => artist.name).join(' / ');
+    final resolvedArtist = artist.isNotEmpty ? artist : '未知艺人';
+    final rawTitle =
+        asString(json['name']) ?? asString(json['audio_name']) ?? '未知歌曲';
     final albumInfo = json['albuminfo'];
     final albumMap = albumInfo is Map<String, dynamic> ? albumInfo : null;
 
     return Song(
       id: asString(json['fileid']) ?? asString(json['hash']) ?? '',
-      title: asString(json['name']) ?? asString(json['audio_name']) ?? '未知歌曲',
-      artist: artist.isNotEmpty ? artist : '未知艺人',
+      title: stripArtistNamePrefix(rawTitle, resolvedArtist),
+      artist: resolvedArtist,
       hash: asString(json['hash']) ?? '',
       albumId: asString(json['album_id']) ?? asString(albumMap?['album_id']),
       albumAudioId:
@@ -691,6 +794,11 @@ class Song {
       artists = [ArtistRef(id: artistId, name: authorName)];
     }
     final artistName = artists.map((artist) => artist.name).join(' / ');
+    final resolvedArtist = artistName.isNotEmpty
+        ? artistName
+        : authorName ?? '未知艺人';
+    final rawTitle =
+        asString(json['audio_name']) ?? asString(json['name']) ?? '未知歌曲';
     final transParam = asMap(json['trans_param']);
 
     return Song(
@@ -699,8 +807,8 @@ class Song {
           asString(json['audio_id']) ??
           asString(json['hash']) ??
           '',
-      title: asString(json['audio_name']) ?? asString(json['name']) ?? '未知歌曲',
-      artist: artistName.isNotEmpty ? artistName : authorName ?? '未知艺人',
+      title: stripArtistNamePrefix(rawTitle, resolvedArtist),
+      artist: resolvedArtist,
       hash: asString(json['hash']) ?? '',
       albumId: asString(json['album_id']),
       albumAudioId: asString(json['album_audio_id']),
@@ -789,6 +897,10 @@ class Song {
         .where((artist) => artist.name.isNotEmpty)
         .toList();
     final artistName = artists.map((artist) => artist.name).join(' / ');
+    final resolvedArtist = artistName.isNotEmpty
+        ? artistName
+        : asString(base['author_name']) ?? '未知艺人';
+    final rawTitle = asString(base['audio_name']) ?? '未知歌曲';
 
     return Song(
       id:
@@ -796,18 +908,38 @@ class Song {
           asString(base['album_id']) ??
           asString(json['id']) ??
           '',
-      title: asString(base['audio_name']) ?? '未知歌曲',
-      artist: artistName.isNotEmpty
-          ? artistName
-          : asString(base['author_name']) ?? '未知艺人',
+      title: stripArtistNamePrefix(rawTitle, resolvedArtist),
+      artist: resolvedArtist,
       hash: asString(audioInfo['hash']) ?? '',
       albumId: asString(base['album_id']),
-      albumAudioId: asString(audioInfo['hash']) ?? asString(json['id']),
+      // 注意：`/album/songs` 只返回 `audio_info.hash`，没有数字 `album_audio_id`。
+      // 不能用 hash 顶替：`/song/url` 会把它当成 album_audio_id 传下去，
+      // 导致专辑歌曲解析不出播放地址。缺失时留空，由调用方按 hash 回填或省略。
+      albumAudioId: asString(json['album_audio_id']),
       albumName: asString(albumInfo['album_name']),
       coverUrl: normalizeImageUrl(asString(albumInfo['cover'])),
       artists: artists,
       duration: durationFromMilliseconds(audioInfo['duration']),
       releaseDate: releaseDateFromSongJson(json),
+    );
+  }
+
+  /// 只覆盖 [albumAudioId]：`/album/songs` 不给数字 ID，需要补查后替换。
+  Song copyWith({String? albumAudioId}) {
+    return Song(
+      id: id,
+      title: title,
+      artist: artist,
+      hash: hash,
+      albumId: albumId,
+      albumAudioId: albumAudioId ?? this.albumAudioId,
+      albumName: albumName,
+      coverUrl: coverUrl,
+      duration: duration,
+      releaseDate: releaseDate,
+      artists: artists,
+      isCloudDrive: isCloudDrive,
+      source: source,
     );
   }
 
@@ -831,9 +963,13 @@ class Song {
                 })
             .toList(),
         if (isCloudDrive) 'isCloudDrive': true,
+        // 音源必须持久化：否则重启后网易云/本地歌曲会被当成酷狗歌曲，
+        // 恢复队列后点「下一首」拿不到播放地址，表现为无法切歌。
+        'source': source.name,
       };
 
   factory Song.fromCache(Map<String, dynamic> json) {
+    final cachedSource = asString(json['source']);
     return Song(
       id: asString(json['id']) ?? '',
       title: asString(json['title']) ?? '未知歌曲',
@@ -855,6 +991,10 @@ class Song {
           .where((artist) => artist.name.isNotEmpty)
           .toList(),
       isCloudDrive: json['isCloudDrive'] == true,
+      source: SongSource.values.firstWhere(
+        (value) => value.name == cachedSource,
+        orElse: () => SongSource.kugou,
+      ),
     );
   }
 }
@@ -1029,20 +1169,26 @@ class _SongDisplayName {
 /// 仅当前缀与已知歌手名一致时才剥离，避免误伤歌名本身含连字符的歌曲。
 /// 多个歌手时兼容「汪峰 / 李荣浩」「汪峰、李荣浩」等分隔写法。
 String stripArtistNamePrefix(String title, String artistName) {
-  if (artistName.isEmpty) {
+  if (artistName.isEmpty || artistName == '未知艺人') {
     return title;
   }
-  final names = artistName.split(' / ').where((name) => name.isNotEmpty);
-  final candidates = [
-    RegExp.escape(artistName),
-    names.map(RegExp.escape).join(r'\s*[/、&_,，–—-]?\s*'),
+  final names = artistName
+      .split(RegExp(r'\s*[/、,，&]\s*'))
+      .map((name) => name.trim())
+      .where((name) => name.isNotEmpty)
+      .toList();
+  final candidates = <String>[
+    RegExp.escape(artistName.trim()),
+    if (names.isNotEmpty)
+      names.map(RegExp.escape).join(r'\s*[/、&_,，–—-]?\s*'),
   ];
   for (final candidate in candidates) {
     final match = RegExp(
       '^$candidate\\s*[-–—]\\s*',
+      caseSensitive: false,
     ).firstMatch(title);
     if (match != null && match.end < title.length) {
-      return title.substring(match.end);
+      return title.substring(match.end).trimLeft();
     }
   }
   return title;
@@ -1081,6 +1227,21 @@ class SongPage {
   final int rawItemCount;
 }
 
+/// 排行榜歌曲分页结果。
+class RankSongPage {
+  const RankSongPage({
+    required this.songs,
+    required this.total,
+    required this.rawItemCount,
+  });
+
+  final List<Song> songs;
+
+  /// 榜单歌曲总数（服务端给的 `total`）。
+  final int total;
+  final int rawItemCount;
+}
+
 class ArtistRef {
   const ArtistRef({required this.id, required this.name, this.avatarUrl});
 
@@ -1089,18 +1250,54 @@ class ArtistRef {
   final String? avatarUrl;
 }
 
+/// 歌手介绍的一个分段（`/artist/detail` 的 `long_intro` 项）。
+class ArtistIntroSection {
+  const ArtistIntroSection({required this.title, required this.content});
+
+  final String title;
+  final String content;
+}
+
 class ArtistDetail {
   const ArtistDetail({
     required this.id,
     required this.name,
     this.avatarUrl,
     this.birthday,
+    this.intro,
+    this.sections = const [],
   });
 
   final String id;
   final String name;
   final String? avatarUrl;
   final String? birthday;
+
+  /// 短简介（`intro`）。
+  final String? intro;
+
+  /// 长文本分段（`long_intro`：简介 / 基本资料 / 演艺经历 …）。
+  final List<ArtistIntroSection> sections;
+
+  /// 供页面展示的完整介绍。
+  ///
+  /// `intro` 是长文本第一段「简介」的摘要，两处都展示会明显重复，
+  /// 所以有短简介时跳过同名的「简介」分段。
+  String? get introText {
+    final parts = <String>[];
+    final short = intro?.trim();
+    final hasShort = short != null && short.isNotEmpty;
+    if (hasShort) parts.add(short);
+    for (final section in sections) {
+      final content = section.content.trim();
+      if (content.isEmpty) continue;
+      if (hasShort && section.title.trim() == '简介') continue;
+      final title = section.title.trim();
+      parts.add(title.isEmpty ? content : '$title\n$content');
+    }
+    if (parts.isEmpty) return null;
+    return parts.join('\n\n');
+  }
 
   factory ArtistDetail.fromJson(
     Map<String, dynamic> json, {
@@ -1113,6 +1310,17 @@ class ArtistDetail {
         asString(json['sizable_avatar']) ?? asString(json['avatar']),
       ),
       birthday: asString(json['birthday']),
+      intro: asString(json['intro']),
+      sections: asList(json['long_intro'])
+          .whereType<Map>()
+          .map(
+            (item) => ArtistIntroSection(
+              title: asString(asMap(item)['title']) ?? '',
+              content: asString(asMap(item)['content']) ?? '',
+            ),
+          )
+          .where((section) => section.content.isNotEmpty)
+          .toList(),
     );
   }
 }
@@ -1974,6 +2182,22 @@ String? normalizeImageUrl(String? url, {int size = 480}) {
   return normalized;
 }
 
+/// 从若干候选字段里挑第一个「能直接当图片地址用」的值。
+///
+/// 酷狗的 `cover` / `img` 字段有时只有文件名，拼不出可用地址；
+/// 这里跳过这类裸文件名，避免把 URL 传给 Image 后必然加载失败。
+String? _firstUrl(Object? first, [Object? second, Object? third, Object? fourth]) {
+  for (final value in [first, second, third, fourth]) {
+    final text = asString(value);
+    if (text == null) continue;
+    if (text.startsWith('//')) return 'https:$text';
+    if (text.startsWith('http://') || text.startsWith('https://')) {
+      return text;
+    }
+  }
+  return null;
+}
+
 String formatDuration(Duration? duration) {
   if (duration == null) {
     return '--:--';
@@ -2285,15 +2509,56 @@ class ArtistAlbum {
           asString(json['name']) ??
           asString(json['albumname']) ??
           '未知专辑',
+      // `cover` / `img` 里常常只是文件名（如 20260319xxxx.jpg），
+      // 直接当 URL 用会全部加载失败；只有 `sizable_cover` 等字段是完整地址。
       coverUrl: normalizeImageUrl(
-        asString(json['cover']) ??
-            asString(json['sizable_cover']) ??
-            asString(json['img']),
+        _firstUrl(
+          json['sizable_cover'],
+          json['flexible_cover'],
+          json['cover'],
+          json['img'],
+        ),
       ),
       authorName:
           asString(json['author_name']) ?? asString(json['singer']),
       publishDate:
           asString(json['publish_date']) ?? asString(json['publish_time']),
+      intro: asString(json['intro']),
+    );
+  }
+}
+
+/// 专辑详情（`/album/detail`）。
+class AlbumDetail {
+  const AlbumDetail({
+    required this.id,
+    required this.name,
+    this.coverUrl,
+    this.authorName,
+    this.publishDate,
+    this.intro,
+  });
+
+  final String id;
+  final String name;
+  final String? coverUrl;
+  final String? authorName;
+  final String? publishDate;
+  final String? intro;
+
+  factory AlbumDetail.fromJson(Map<String, dynamic> json) {
+    return AlbumDetail(
+      id: asString(json['album_id']) ?? asString(json['id']) ?? '',
+      name: asString(json['album_name']) ?? '未知专辑',
+      coverUrl: normalizeImageUrl(
+        _firstUrl(
+          json['sizable_cover'],
+          json['cover'],
+          json['flexible_cover'],
+        ),
+      ),
+      authorName: asString(json['author_name']),
+      publishDate: asString(json['publish_date']),
       intro: asString(json['intro']),
     );
   }
@@ -2319,14 +2584,23 @@ class BusiVipInfo {
 
   factory BusiVipInfo.fromJson(Map<String, dynamic> json) {
     return BusiVipInfo(
-      isVip: (asInt(json['is_vip']) ?? 0) == 1,
-      productType: asString(json['product_type']),
-      busiType: asString(json['busi_type']),
-      vipBeginTime: asString(json['vip_begin_time']),
-      vipEndTime: asString(json['vip_end_time']),
-      vipClearday: asString(json['vip_clearday']),
+      isVip: (asInt(json['is_vip']) ?? 0) == 1 || json['isVip'] == true,
+      productType: asString(json['product_type'] ?? json['productType']),
+      busiType: asString(json['busi_type'] ?? json['busiType']),
+      vipBeginTime: asString(json['vip_begin_time'] ?? json['vipBeginTime']),
+      vipEndTime: asString(json['vip_end_time'] ?? json['vipEndTime']),
+      vipClearday: asString(json['vip_clearday'] ?? json['vipClearday']),
     );
   }
+
+  Map<String, dynamic> toCache() => {
+        'is_vip': isVip ? 1 : 0,
+        'product_type': productType,
+        'busi_type': busiType,
+        'vip_begin_time': vipBeginTime,
+        'vip_end_time': vipEndTime,
+        'vip_clearday': vipClearday,
+      };
 }
 
 /// 当前登录用户 VIP 信息（/user/vip/detail）。
@@ -2347,21 +2621,70 @@ class UserVipInfo {
   final bool isSuperVip;
   final bool isConceptVip;
 
-  bool get isVipActive => isVip == 1;
+  bool get hasActiveConceptVip =>
+      isConceptVip ||
+      busiVip.any((b) => b.isVip && b.busiType == 'concept');
+
+  bool get hasActiveSuperVip =>
+      isSuperVip ||
+      busiVip.any((b) => b.isVip && b.productType == 'svip');
+
+  bool get hasActiveVip =>
+      isVip == 1 ||
+      hasActiveConceptVip ||
+      hasActiveSuperVip ||
+      busiVip.any((b) => b.isVip);
+
+  bool get isVipActive => hasActiveVip;
+
+  String get displayLabel {
+    if (hasActiveSuperVip) return '豪华VIP';
+    if (hasActiveConceptVip) return '概念版VIP';
+    if (hasActiveVip) return '畅听VIP';
+    return '暂未开通 VIP';
+  }
+
+  String? get primaryEndTime {
+    for (final item in busiVip) {
+      if (item.isVip &&
+          item.busiType == 'concept' &&
+          item.vipEndTime != null &&
+          item.vipEndTime!.isNotEmpty) {
+        return item.vipEndTime;
+      }
+    }
+    for (final item in busiVip) {
+      if (item.isVip &&
+          item.vipEndTime != null &&
+          item.vipEndTime!.isNotEmpty) {
+        return item.vipEndTime;
+      }
+    }
+    return null;
+  }
 
   factory UserVipInfo.fromJson(Map<String, dynamic> json) {
     return UserVipInfo(
-      userId: asString(json['userid']),
-      isVip: asInt(json['is_vip']) ?? 0,
-      vipType: asInt(json['vip_type']),
-      busiVip: asList(json['busi_vip'])
-          .whereType<Map<String, dynamic>>()
-          .map(BusiVipInfo.fromJson)
+      userId: asString(json['userid'] ?? json['userId']),
+      isVip: asInt(json['is_vip'] ?? json['isVip']) ?? 0,
+      vipType: asInt(json['vip_type'] ?? json['vipType']),
+      busiVip: asList(json['busi_vip'] ?? json['busiVip'])
+          .whereType<Map>()
+          .map((item) => BusiVipInfo.fromJson(asMap(item)))
           .toList(),
       isSuperVip: json['isSuperVip'] == true,
       isConceptVip: json['isConceptVip'] == true,
     );
   }
+
+  Map<String, dynamic> toCache() => {
+        'userid': userId,
+        'is_vip': isVip,
+        'vip_type': vipType,
+        'busi_vip': busiVip.map((e) => e.toCache()).toList(),
+        'isSuperVip': isSuperVip,
+        'isConceptVip': isConceptVip,
+      };
 }
 
 /// 歌曲高潮片段信息（/song/climax）。
@@ -2383,6 +2706,47 @@ class SongClimax {
       startTime: Duration(milliseconds: asInt(json['start_time']) ?? 0),
       endTime: Duration(milliseconds: asInt(json['end_time']) ?? 0),
       hash: asString(json['hash']) ?? '',
+    );
+  }
+}
+
+/// 排行榜（`/rank/list`）中的一个榜单。
+class RankBoard {
+  const RankBoard({
+    required this.id,
+    required this.name,
+    this.coverUrl,
+    this.classify = 0,
+    this.previewSongs = const [],
+  });
+
+  /// 酷狗榜单 id，如 `8888`（TOP500）。
+  final String id;
+  final String name;
+  final String? coverUrl;
+
+  /// 榜单分组：1 热门、2 地区、3 特色、4 全球、5 曲风。
+  final int classify;
+
+  /// 榜单前三首，用于卡片预览。
+  final List<String> previewSongs;
+
+  factory RankBoard.fromJson(Map<String, dynamic> json) {
+    final rawId = asString(json['rankid']) ?? '';
+    return RankBoard(
+      id: rawId,
+      name: asString(json['rankname']) ?? '未知榜单',
+      coverUrl: normalizeImageUrl(
+        asString(json['img_9']) ??
+            asString(json['img_1']) ??
+            asString(json['imgurl']),
+      ),
+      classify: asInt(json['classify']) ?? 0,
+      previewSongs: asList(json['songinfo'])
+          .whereType<Map<String, dynamic>>()
+          .map((item) => asString(item['name']))
+          .whereType<String>()
+          .toList(growable: false),
     );
   }
 }
