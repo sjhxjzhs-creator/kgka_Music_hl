@@ -189,8 +189,6 @@ void main() {
   });
 
   testWidgets('Windows 启动恢复预加载须等原生就绪门控后才 load', (tester) async {
-    debugDefaultTargetPlatformOverride = TargetPlatform.windows;
-    addTearDown(() => debugDefaultTargetPlatformOverride = null);
     player.currentSong = song;
 
     await tester.pumpWidget(const SizedBox.shrink()); // 触发首帧回调
@@ -201,11 +199,9 @@ void main() {
       await Future<void>.delayed(const Duration(milliseconds: 400)); // 门控释放
       expect(handler.loadCalls, 1);
     });
-  });
+  }, variant: TargetPlatformVariant.only(TargetPlatform.windows));
 
   testWidgets('Windows 下播放历史歌曲行随 player 重建但被语义树隔离', (tester) async {
-    debugDefaultTargetPlatformOverride = TargetPlatform.windows;
-    addTearDown(() => debugDefaultTargetPlatformOverride = null);
     SharedPreferences.setMockInitialValues({
       'playback_history': jsonEncode([song.toCache()]),
     });
@@ -223,11 +219,9 @@ void main() {
       findsOneWidget,
       reason: '随播放进度重建的历史行必须隔离语义树以规避 Windows AXTree 竞态',
     );
-  });
+  }, variant: TargetPlatformVariant.only(TargetPlatform.windows));
 
   testWidgets('非 Windows 平台保留历史行语义（无障碍不回归）', (tester) async {
-    debugDefaultTargetPlatformOverride = TargetPlatform.android;
-    addTearDown(() => debugDefaultTargetPlatformOverride = null);
     SharedPreferences.setMockInitialValues({
       'playback_history': jsonEncode([song.toCache()]),
     });
@@ -244,5 +238,5 @@ void main() {
       ),
       findsNothing,
     );
-  });
+  }, variant: TargetPlatformVariant.only(TargetPlatform.android));
 }
